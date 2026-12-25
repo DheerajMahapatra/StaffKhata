@@ -1,0 +1,226 @@
+rules_version = '2';
+
+// StaffKhata — Cloud Firestore Security Rules
+//
+// Access model
+//   /users/{uid} (+ staff / attendance / advances / payments)
+//       Private owner khata. Only the signed-in owner can read or write it.
+//   /shopCodes/{shopCode}
+//       Permanent shop-code reservation. Any signed-in user may read one code
+//       during the owner sign-in transaction; only the claiming owner can
+//       create it (atomically with their /users/{uid} profile). Never updated
+//       or deleted by the app, never listed.
+//   /staffDirectory/{lookupKey}
+//       Read-only projections published by the owner. Any signed-in account
+//       may get one entry by its exact key (lookupKey = SHOPCODE_phone) but may
+//       never list the collection. Only the shop that owns the lookupKey
+//       prefix writes or deletes entries. A staff account may update only
+//       boundUid + lastLoginAt on its own matching entry (UID binding).
+//   /staffDirectory/{lookupKey}/months/{monthKey}
+//       Published month snapshots. Readable by the owning shop owner and by
+//       the staff account whose /staffLinks/{uid}.lookupKey matches. Only the
+//       owning shop writes.
+//   /staffLinks/{staffUid}
+//       Self-written pointer from a staff auth uid to its lookupKey. Only the
+//       staff account may read or write its own link; never listed.
+//
+// Background on the access-call budget: batched writes allow 20 document
+// access calls (exists/get/getAfter) for the whole batch. The rules below use
+// 2 calls per directory/month operation, and the client commits those in
+// batches of 8 (see OwnerDataProvider.tsx).
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    /* ------------------------------------------------------------------ */
+    /* Shared helpers                                                      */
+    /* ------------------------------------------------------------------ */
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isSelf(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // lookupKey = "<SHOPCODE>_<phone>" — see src/utils/keys.ts makeLookupKey().
+    function isValidLookupKey(lookupKey) {
+      return lookupKey.matches('[A-Z0-9]{4,10}_[0-9]{7,10}');
+    }
+
+    // The caller is the owner of the shop encoded in the lookupKey prefix.
+    // exists() guards get() so staff accounts (which have no /users/{uid}
+    // document) evaluate to false rather than raising a rule error.
+    function isOwnerOfLookupKey(lookupKey) {
+      return isSignedIn()
+        && isValidLookupKey(lookupKey)
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.shopCode
+             == lookupKey.split('_')[0];
+    }
+
+    // The caller is a staff account whose staffLinks/{uid} points at lookupKey
+    // and whose directory entry is currently bound to this same uid. Deleting
+    // or re-syncing the directory entry (owner "Reset Phone Login") therefore
+    // revokes the former staff account's access to the month snapshots until
+    // it signs in again and re-binds.
+    function isBoundStaffFor(lookupKey) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/staffLinks/$(request.auth.uid))
+        && get(/databases/$(database)/documents/staffLinks/$(request.auth.uid)).data.lookupKey
+             == lookupKey
+        && exists(/databases/$(database)/documents/staffDirectory/$(lookupKey))
+        && get(/databases/$(database)/documents/staffDirectory/$(lookupKey)).data.boundUid
+             == request.auth.uid;
+    }
+
+    // Deterministic staff auth principal for a shop code + normalized phone
+    // (see src/utils/keys.ts staffAuthEmail()).
+    function isStaffPrincipalFor(shopCode, phone) {
+      return request.auth.token.get('email', '')
+        == 'staff.' + phone + '.' + shopCode.lower() + '@staffkhata.app';
+    }
+
+    // A staff account may claim the UID binding on its own directory entry:
+    //   - the account is not an owner and its auth email is the deterministic
+    //     staff principal for that entry's shopCode + phone,
+    //   - only boundUid + lastLoginAt change,
+    //   - boundUid becomes the caller's uid and was previously empty or the
+    //     same uid (an entry bound to another account cannot be hijacked),
+    //   - the entry stays active.
+    function canStaffBindOwnEntry(lookupKey) {
+      let current = resource.data;
+      let next = request.resource.data;
+      return isSignedIn()
+        && !exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && isValidLookupKey(lookupKey)
+        && current.shopCode is string
+        && current.phone is string
+        && current.active == true
+        && lookupKey == current.shopCode + '_' + current.phone
+        && isStaffPrincipalFor(current.shopCode, current.phone)
+        && next.diff(current).affectedKeys().hasOnly(['boundUid', 'lastLoginAt'])
+        && next.boundUid == request.auth.uid
+        && (current.get('boundUid', null) == null || current.get('boundUid', null) == request.auth.uid)
+        && next.active == true;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Shop codes — reserved once during the owner sign-in transaction      */
+    /* ------------------------------------------------------------------ */
+
+    match /shopCodes/{shopCode} {
+      // Owner sign-in reads this document inside a transaction to check
+      // whether the code is already claimed. Listing stays private.
+      allow get: if isSignedIn();
+      allow list: if false;
+
+      // Created atomically with /users/{uid} (and only when that profile
+      // carries the same shopCode), so orphan reservations cannot be made.
+      allow create: if isSignedIn()
+        && shopCode.matches('[A-Z0-9]{4,10}')
+        && request.resource.data.keys().hasOnly(['ownerUid', 'shopName', 'updatedAt'])
+        && request.resource.data.ownerUid == request.auth.uid
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.shopCode
+             == shopCode;
+
+      // Permanent in Firebase mode: nothing in the app edits or deletes it.
+      allow update, delete: if false;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Owner khata — strictly private to /users/{uid}                       */
+    /* ------------------------------------------------------------------ */
+
+    match /users/{uid} {
+      allow get, list: if isSelf(uid);
+
+      allow create: if isSelf(uid)
+        && request.resource.data.keys().hasOnly(['shopCode', 'shopName', 'createdAt', 'updatedAt'])
+        && request.resource.data.shopCode.matches('[A-Z0-9]{4,10}')
+        && request.resource.data.shopName is string
+        && request.resource.data.shopName.size() > 0
+        && request.resource.data.shopName.size() <= 60
+        && getAfter(/databases/$(database)/documents/shopCodes/$(request.resource.data.shopCode)).data.ownerUid
+             == request.auth.uid;
+
+      // Only the shop name is editable after creation; shopCode stays fixed so
+      // the owner's auth email mapping (username.shopcode@staffkhata.app) holds.
+      allow update: if isSelf(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['shopName', 'updatedAt'])
+        && request.resource.data.shopCode == resource.data.shopCode
+        && request.resource.data.shopName is string
+        && request.resource.data.shopName.size() > 0
+        && request.resource.data.shopName.size() <= 60;
+
+      allow delete: if false;
+
+      match /staff/{staffId} {
+        allow read, write: if isSelf(uid);
+      }
+
+      match /attendance/{attendanceId} {
+        allow read, write: if isSelf(uid);
+      }
+
+      match /advances/{advanceId} {
+        allow read, write: if isSelf(uid);
+      }
+
+      match /payments/{paymentId} {
+        allow read, write: if isSelf(uid);
+      }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Published read-only staff directory                                  */
+    /* ------------------------------------------------------------------ */
+
+    match /staffDirectory/{lookupKey} {
+      // Any signed-in account can resolve a single entry by its exact key
+      // (needed before a staff account has a staffLinks document). Staff
+      // portal listeners rely on this get; the collection can never be listed.
+      allow get: if isSignedIn();
+      allow list: if false;
+
+      allow create, delete: if isOwnerOfLookupKey(lookupKey);
+
+      // Owners publish / refresh / remove their own entries. A staff account
+      // may only stamp boundUid + lastLoginAt onto its own matching entry.
+      allow update: if isOwnerOfLookupKey(lookupKey)
+        || canStaffBindOwnEntry(lookupKey);
+
+      match /months/{monthKey} {
+        // Published month snapshots: readable by the owning shop's owner and
+        // by the staff account linked to this directory key. Owner-only writes.
+        allow get, list: if isOwnerOfLookupKey(lookupKey) || isBoundStaffFor(lookupKey);
+        allow create, update, delete: if isOwnerOfLookupKey(lookupKey);
+      }
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Staff auth uid -> directory lookup key link                          */
+    /* ------------------------------------------------------------------ */
+
+    match /staffLinks/{staffUid} {
+      allow get: if isSelf(staffUid);
+      allow list: if false;
+      allow delete: if isSelf(staffUid);
+
+      allow create, update: if isSelf(staffUid)
+        && request.resource.data.keys().hasOnly(['lookupKey', 'shopCode', 'phone', 'staffName', 'updatedAt'])
+        && request.resource.data.keys().hasAll(['lookupKey', 'shopCode', 'phone', 'updatedAt'])
+        && request.resource.data.shopCode is string
+        && request.resource.data.phone is string
+        && request.resource.data.shopCode.matches('[A-Z0-9]{4,10}')
+        && request.resource.data.phone.matches('[0-9]{7,10}')
+        && request.resource.data.lookupKey
+             == request.resource.data.shopCode + '_' + request.resource.data.phone
+        && isStaffPrincipalFor(request.resource.data.shopCode, request.resource.data.phone)
+        && (!('staffName' in request.resource.data) || request.resource.data.staffName is string);
+    }
+
+    // Everything not matched above is denied by default.
+  }
+}
