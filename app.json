@@ -41,6 +41,12 @@
           "resizeMode": "contain"
         }
       ]
-    ]
+    ],
+    "owner": "dheeraj2029s-team",
+    "extra": {
+      "eas": {
+        "projectId": "63315e51-d8bc-4065-9067-727a2c223f41"
+      }
+    }
   }
 }
